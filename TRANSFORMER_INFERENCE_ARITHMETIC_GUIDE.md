@@ -199,12 +199,96 @@ $$\text{Hardware Ratio} = \frac{A_f}{A_c} = \frac{312 \times 10^{12} \text{ FLOP
 
 ## 7. Intermediate Memory Costs
 
-虽然 LayerNorm、Softmax 和 Activation 的 FLOPs 占比极低，但它们属于 **Element-wise / Normalization** 算子，需要频繁从显存读写激活值（Read/Write），是纯粹的 Memory-bound 操作。
+在前面的章节中，我们的 FLOPs 计数几乎完全聚焦在大矩阵乘法（GEMM / GEMV，如线性投影层和 MLP 层）。但在真实的 Transformer 执行过程中，还存在大量非 GEMM 算子。
 
-- **Kernel Fusion（算子融合）**：未融合的 Softmax 需要 4 次显存往返；良好融合的算子可以将多次访存合并为 1 次读 1 次写。
-- **模型尺度的影响**：
-  - 中小模型（如 336M）：非 GEMM 访存开销占总延迟的 **43%**；
-  - 超大模型（如 52B）：$d_\text{model}$ 扩大 8 倍，GEMM 计算量增长 64 倍，非 GEMM 开销占比下降至约 **5%**。
+本节基于经典论文 *《Data Movement Is All You Need》* 的视角，深入剖析**中间激活值（Intermediate Activations）、非 GEMM 算子的访存开销以及 GPU 算子融合（Kernel Fusion）** 对端到端延迟的实质影响。
+
+---
+
+### 7.1 Transformer 算子的三大分类
+
+在底层的硬件执行视角，Transformer 的所有操作可以划分为三类：
+
+```
+┌────────────────────────────────────────────────────────────────────────┐
+│                        Transformer 底层算子分类                        │
+├─────────────────────────┬──────────────────────────────────────────────┤
+│ 1. 张量收缩             │ 矩阵乘法（GEMM/GEMV）：QKV 投影、Wo 输出投影、│
+│    (Tensor Contractions)│ MLP W1/W2 升降维。计算密集，耗费大量 FLOPs。 │
+├─────────────────────────┼──────────────────────────────────────────────┤
+│ 2. 统计归一化           │ Softmax、LayerNorm / RMSNorm。               │
+│    (Statistical Norms)  │ 需要规约求和计算均值/方差/指数和，访存密集。 │
+├─────────────────────────┼──────────────────────────────────────────────┤
+│ 3. 逐元素算子           │ 激活函数（GELU/ReLU/SwiGLU）、Bias Add、     │
+│    (Element-wise Ops)   │ Dropout、残差连接相加。纯逐点计算，极度访存。│
+└─────────────────────────┴──────────────────────────────────────────────┘
+```
+
+#### 为什么非 GEMM 算子的延迟不能用 FLOPs 估算？
+- 硬件标称的 **312 TFLOPs/s** 算力是专门针对张量乘加单元（Tensor Core 乘加指令，Multiply-Add）给出的。
+- LayerNorm、Softmax 和 ReLU 等算子虽然也做数学运算，但其运算强度（FLOPs per Byte）极低（通常 $< 1 \sim 2$），远低于硬件平衡点（208 FLOPs/Byte）。
+- **核心结论**：这些非 GEMM 算子的瓶颈**百分之百在显存读写（Memory Bandwidth Bound）**。计算它们的时间并不取决于做了多少次加减法，而是取决于**从显存读写激活值张量（Read/Write Activations）花费了多长时间**。
+
+---
+
+### 7.2 令人震惊的实测现象：Softmax 为什么比 QKV 计算还慢？
+
+引用 *《Data Movement Is All You Need》* 论文中的实测数据（Table A.1）：
+在一个 336M 参数量（$n_\text{layers} = 24, d_\text{model} = 1024$）的 BERT 级别模型中：
+- **Softmax 的执行延迟居然略高于计算 Q, K, V 投影的总耗时！**（QKV 投影计算量是整个模型的核心，而 Softmax 甚至不需要任何大矩阵乘法）。
+
+#### 为什么会这样？—— 内存往返次数（Round-trips）的诅咒
+GPU 执行任务是以 **Kernel（核函数）** 为单位调度的：
+1. **未充分融合的 Softmax** 通常包含以下多个连续步骤：
+   - Step 1: 从显存读取矩阵 $\rightarrow$ 计算每行最大值 $\text{max}(x)$（防溢出） $\rightarrow$ 写回显存。
+   - Step 2: 从显存读取数据和最大值 $\rightarrow$ 计算分子 $\exp(x - \text{max})$ $\rightarrow$ 写回显存。
+   - Step 3: 从显存读取 $\exp$ 结果 $\rightarrow$ 求和计算分母 $\sum \exp$ $\rightarrow$ 写回显存。
+   - Step 4: 从显存读取分子与分母 $\rightarrow$ 执行除法归一化 $\rightarrow$ 写回显存。
+2. 整个流程经历了 **4 次读取 + 4 次写入**（共 8 次显存往返）！对于 $1.5 \text{ TB/s}$ 的显存带宽，频繁搬运整个注意力矩阵造成了严重的显存带宽拥堵。
+
+---
+
+### 7.3 GPU 算子融合（Kernel Fusion）
+
+为了解决内存搬运瓶颈，现代高性能推理框架（如 FasterTransformer、TensorRT-LLM、vLLM 以及 FlashAttention）广泛采用了 **算子融合（Kernel Fusion）**：
+
+```
+【未融合状态 (Multiple Kernels)】
+  [Global Memory] ──(Read)──> [Kernel 1: Add] ──(Write)──> [Global Memory]
+  [Global Memory] ──(Read)──> [Kernel 2: Mul] ──(Write)──> [Global Memory]
+  * 代价：2 次读 + 2 次写，两次启动 Kernel 开销
+
+【融合后 (Fused Kernel)】
+  [Global Memory] ──(Read)──> [Fused Kernel: Add + Mul in SRAM/Registers] ──(Write)──> [Global Memory]
+  * 收益：1 次读 + 1 次写，中间结果暂存在片上寄存器/SRAM 中，减少 50% 显存访存！
+```
+
+- **理想 Softmax 融合**：在 GPU 片上共享内存（Shared Memory / SRAM）中一次性完成减最大值、求指数、累加和除法归一化，将访存压缩为 **1 次读 + 1 次写**。
+- **Attention 整体融合（FlashAttention 的前身思想）**：作者指出计算 $Q \times K^T$ 产生的大矩阵如果直接写入显存再读出来做 Softmax，是极大的浪费；将 GEMM 与 Softmax 在片上融合计算，能节省巨量显存带宽。
+
+---
+
+### 7.4 模型尺度缩放效应：为什么模型越大，中间激活开销占比越小？
+
+作者给出了一个非常漂亮的**量纲缩放推导（Scaling Analysis）**：
+
+假设模型隐藏层维度为 $d_\text{model}$：
+1. **非 GEMM 中间激活算子（LayerNorm, Bias, Softmax, Residual）**：
+   - 操作的张量大多是 $1 \times d_\text{model}$ 的向量或中间状态。
+   - **显存搬运量按 $O(d_\text{model})$ 线性增长**。
+   - 因此中间激活耗费的时间随维度增长为 **$8$ 倍**（当 $d_\text{model}$ 扩大 8 倍时）。
+2. **张量收缩大算子（GEMM / GEMV）**：
+   - 权重矩阵尺寸为 $d_\text{model} \times d_\text{model}$。
+   - **参数量与计算量按 $O(d_\text{model}^2)$ 二次方增长**。
+   - 因此主 GEMM 耗费的计算量随维度增长为 **$8^2 = 64$ 倍**。
+
+#### 定量对比结果：
+- **在 336M 小模型上（$d_\text{model} = 1024$）**：
+  中间激活与非 GEMM 算子的访存耗时占到了整个模型推理总延迟的 **43%**（几乎占了一半耗时！）。
+- **在 52B 大模型上（$d_\text{model} = 8192$，$d_\text{model}$ 扩大 8 倍）**：
+  GEMM 计算量增长了 64 倍，而向量访存仅增长 8 倍。经计算，中间激活占总延迟的比例急剧下降至仅约 **5%**。
+
+> **核心结论**：**模型越大，Transformer 就越接近纯粹的 GEMM 矩阵乘法**。对于 52B/70B 以上的超大模型，我们在粗算推理延迟时忽略 LayerNorm 和激活函数等中间损耗（误差仅 ~5%），这是第一性原理简化公式依然非常精确的数学根源。
 
 ---
 
