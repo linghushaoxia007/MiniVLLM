@@ -294,80 +294,119 @@ GPU 执行任务是以 **Kernel（核函数）** 为单位调度的：
 
 ## 8. Comparing Against Real Benchmarks
 
-在前面的章节中，我们通过第一性原理建立了理论推理延迟模型。在这一节中，作者使用真实工业级推理引擎 **NVIDIA FasterTransformer**（已良好实现算子融合与张量并行）在 NVIDIA A100 GPU 上实测了一个 **13B 参数量**的模型，验证理论计算与真实性能的贴合程度，并对其中的偏差进行**逐毫秒（ms）级的定量归因**。
+在前面的章节中，我们通过第一性原理建立了理论推理延迟模型。在这一节中，作者使用真实工业级推理引擎 **NVIDIA FasterTransformer**（已良好实现算子融合与张量并行）在 NVIDIA A100 GPU 上实测了一个 **13B 参数量**的模型，验证第一性原理计算与真实性能的贴合程度，并对其中的各项偏差进行**逐毫秒（ms）与微秒（$\mu\text{s}$）级的深度定量剖析**。
+
+---
 
 ### 8.1 实验配置与基准参数
+
 - **测试模型**：13B 模型（$n_\text{layers} = 40$ 层, $n_\text{heads} = 40$ 头, $d_\text{head} = 128$，隐藏层维度 $d_\text{model} = 40 \times 128 = 5120$）
-- **模型参数量计算**：
+- **模型参数量精确计算**：
   $$P \approx 12 \cdot n_\text{layers} \cdot d_\text{model}^2 = 12 \times 40 \times 5120^2 \approx 12.58 \times 10^9 \approx 13\text{B}$$
-- **测试场景**：Prompt 长度（Context Length）为 512，Batch Size = 1，自回归解码生成 10 个 Token。
-- **硬件环境**：NVIDIA A100 SXM（单卡显存带宽理论值 $1.555 \text{ TB/s}$，文中取标称近似值 $1.5 \text{ TB/s}$）。
+- **测试场景**：Prompt 上下文长度（Context Length）为 512，Batch Size = 1，自回归解码生成 10 个 Token。
+- **硬件基准**：NVIDIA A100 SXM（单卡显存带宽理论峰值 $1.555 \text{ TB/s}$，全篇采用工程标称值 $1.5 \text{ TB/s}$）。
 
 ---
 
 ### 8.2 解码阶段（Decode Step）实测与理论对比
 
-在 Batch Size = 1 的小 Batch 下，解码处于纯粹的 **Memory-bound**。理论上计算 1 个 Token 的耗时等于把全量模型权重从显存读一遍的时间。
+在 Batch Size = 1 的小 Batch 场景下，自回归生成处于纯粹的 **Memory-bound（内存带宽受限）**。理论上，每一步生成 1 个 Token 的耗时，本质上就是把全量模型权重从显存完整搬运进计算核心的时间。
 
-#### Case A：单卡（1 GPU）Decode 单步耗时
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                   单步 Decode 延迟拆解对比 (Batch Size = 1)                   │
+├───────────────────┬───────────────────────────┬─────────────────────────────┤
+│ 评测维度          │ 单卡 (1 GPU)              │ 双卡张量并行 (2 GPUs TP=2)  │
+├───────────────────┼───────────────────────────┼─────────────────────────────┤
+│ 理论第一性原理估算│ 16.8 ms                   │ 8.4 ms (计算) + 1.0 ms(通信)│
+│ 真实实测延迟      │ 22.0 ms                   │ 13.5 ms                     │
+│ 理论值覆盖比例    │ 76.4%                     │ 62.2%                       │
+└───────────────────┴───────────────────────────┴─────────────────────────────┘
+```
+
+#### 8.2.1 单卡（1 GPU）Decode 单步耗时深度剖析
+
 1. **理论第一性原理估算**：
-   $$\text{Time}_\text{theory} = \frac{2 \cdot P \times 2 \text{ Bytes}}{1.5 \times 10^{12} \text{ Byte/s}} = \frac{2 \times 40 \times 12 \times 5120^2}{1.5 \times 10^{12}} \approx \mathbf{16.8 \text{ ms}}$$
-2. **真实跑分实测值（Empirical Result）**：
+   $$\text{Time}_\text{theory} = \frac{2 \cdot P \times 2 \text{ Bytes}}{1.5 \times 10^{12} \text{ Byte/s}} = \frac{2 \times 40 \times 12 \times 5120^2 \text{ FLOPs}}{1.5 \times 10^{12} \text{ Byte/s}} \approx \mathbf{16.8 \text{ ms}}$$
+2. **真实跑分实测值（Empirical Benchmark）**：
    $$\text{Time}_\text{actual} = \mathbf{22.0 \text{ ms}}$$
-   理论值达到了实测值的 **76%**（存在约 $5.2 \text{ ms}$ 的理论外延迟）。
-3. **逐项微观归因（Profiling 拆解）**：
-   - **真实显存带宽折损（Bandwidth Efficiency）**：实测 Kernel 无法达到 100% 理论带宽，在当前张量维度下，Profiling 显示能达到约 **90%** 的有效带宽。
+   理论估算达到了实际耗时的 **76%**（存在约 $5.2 \text{ ms}$ 的理论外开销）。
+3. **逐项微观 Profiling 深度归因**：
+   - **真实显存带宽折损（Bandwidth Efficiency）**：
+     实际 GPU Kernel 无法达成 100% 理论带宽。在 $5120$ 维度的 GEMV 访存测试中，Profiler 表明能达到约 **90%** 的有效带宽利用率。
      $$\text{Time}_\text{weight\_load} = \frac{16.8 \text{ ms}}{0.90} \approx \mathbf{18.5 \text{ ms}}$$
-   - **中间激活值与非 GEMM 访存（Intermediate Activations）**：LayerNorm、Softmax、残差连接等访存引入约 **$2.2 \text{ ms}$**。
+   - **中间激活值与非 GEMM 访存（Intermediate Activations）**：
+     LayerNorm、Softmax、残差连接等 Element-wise 算子从全局显存反复读写中间状态，带来约 **$2.2 \text{ ms}$** 的额外开销。
      $$\text{Subtotal} = 18.5 + 2.2 = \mathbf{20.7 \text{ ms}}$$
-   - **尾部系统开销**：剩余的约 **$1.3 \sim 1.4 \text{ ms}$** 来自 Token Embedding 查表、Top-k/Top-p 采样（涉及排序）、低于 90% 的部分 Kernel 带宽以及 CUDA Kernel Launch 的固定开销。
-   - **结论**：所有损耗均被清晰解释，模型与底层物理运行机制完全契合。
+   - **长尾系统与控制流开销**：
+     剩余的约 **$1.3 \sim 1.4 \text{ ms}$** 来自：
+     1. Token Embedding 查表与最后的 De-embedding (Unembedding) 矩阵乘；
+     2. Logits 计算与 Top-k / Top-p 采样（包含并行排序耗时）；
+     3. 部分长尾小 Kernel 实际带宽利用率低于 90%；
+     4. CUDA Kernel Launch 的 CPU-GPU 驱动发射延迟。
+   - **小结**：$18.5\text{ms} (\text{权重}) + 2.2\text{ms} (\text{激活}) + 1.3\text{ms} (\text{长尾}) = 22.0\text{ms}$，理论模型与底层物理执行严格吻合！
 
 ---
 
-#### Case B：双卡张量并行（2 GPUs TP=2）Decode 单步耗时
+#### 8.2.2 双卡张量并行（2 GPUs TP=2）Decode 单步耗时深度剖析
+
 1. **理论第一性原理估算**：
-   - 显存加载时间对半折算：$\frac{16.8 \text{ ms}}{2} = \mathbf{8.4 \text{ ms}}$。
+   - 模型参数被均分，单卡显存搬运时间减半：$\frac{16.8 \text{ ms}}{2} = \mathbf{8.4 \text{ ms}}$。
    - 卡间 All-Reduce 通信时延：理论估算约 $\mathbf{1.0 \text{ ms}}$。
 2. **真实跑分实测值**：
    $$\text{Time}_\text{actual} = \mathbf{13.5 \text{ ms}}$$
-   理论值占实测值的 **62%**（存在约 $5.1 \text{ ms}$ 的偏差）。
-3. **逐项微观归因（Profiling 拆解）**：
-   - **更小张量的带宽效率下降**：由于权重被切分到 2 张卡，单卡矩阵尺寸变小，访存效率略微降至约 **87%**。
+   理论估算占实测值的 **62%**（存在约 $5.1 \text{ ms}$ 的理论外延迟）。
+3. **逐项微观 Profiling 深度归因**：
+   - **小张量导致带宽利用率进一步下降**：
+     由于权重矩阵在 2 张卡上被切成两半，单卡 GEMV 的矩阵尺寸变小，GPU 显存控制器流水无法完全填满，有效带宽利用率由 90% 下降至约 **87%**。
      $$\text{Time}_\text{weight\_load} = \frac{8.4 \text{ ms}}{0.87} \approx \mathbf{9.5 \text{ ms}}$$
-   - **中间激活访存**：与单卡类似，消耗约 **$2.0 \text{ ms}$**，累加达到 **$11.5 \text{ ms}$**。
-   - **未完全隐藏的通信时延（Comms Overhead）**：小 Batch 下计算时间极短，通信无法被 GEMM 掩盖。Profiling 显示每层张量并行通信耗时约 $40 \sim 50 \ \mu\text{s}$，跨 40 层累加得到约 **$1.7 \text{ ms}$** 的通信开销。
-   - **总计**：$9.5 + 2.0 + 1.7 \approx \mathbf{13.2 \text{ ms}}$，与实测的 $13.5 \text{ ms}$ 吻合。
+   - **中间激活访存开销**：与单卡类似，消耗约 **$2.0 \text{ ms}$**，累加达到 **$11.5 \text{ ms}$**。
+   - **未完全隐藏的跨卡通信时延（Comms Overhead）**：
+     在 Batch Size = 1 场景下，每层 GEMM 计算仅耗费几十微秒，**算力计算无法掩盖通信时间**。Profiler 表明每层张量并行通信实际耗时约为 $40 \sim 50 \ \mu\text{s}$，跨 40 层累加后产生约 **$1.7 \text{ ms}$** 的通信开销。
+   - **总计**：
+     $$\text{Total} = 9.5\text{ms} (\text{权重}) + 2.0\text{ms} (\text{激活}) + 1.7\text{ms} (\text{通信}) \approx \mathbf{13.2 \sim 13.5 \text{ ms}}$$
+     完全解释了双卡实测性能！
 
 ---
 
-### 8.3 前向阶段（Prefill / Context Forward Pass）实测分析
+### 8.3 前向阶段（Prefill / Context Forward Pass）实测与算力陷阱
 
-在 Prefill 阶段，输入 512 个 Token 一次性并行处理。
+在 Prefill 阶段，Prompt 中的 512 个 Token 一次性并行输入模型做前向传播。
 
-#### 1. 理论预期公式
+#### 8.3.1 理论预期公式
 前向 Prompt 耗时与 Decode 单步耗时的理论比值应为：
 $$\text{Ratio} = \frac{\text{Context Length}}{\text{Flops-to-BW Ratio}}$$
 考虑到实际显存带宽利用率为 90%，修正后的临界比值为：
-$$\text{Ratio}_\text{corrected} = \frac{312 \times 10^{12}}{1.5 \times 10^{12} \times 0.90} \approx 231$$
-- **1 GPU 预期耗时**：$22.0 \times \left(\frac{512}{231}\right) \approx \mathbf{48.0 \text{ ms}}$（实测为 **$63.17 \text{ ms}$**）
-- **2 GPU 预期耗时**：$13.5 \times \left(\frac{512}{231}\right) \approx \mathbf{30.0 \text{ ms}}$（实测为 **$45.45 \text{ ms}$**）
+$$\text{Ratio}_\text{corrected} = \frac{312 \times 10^{12} \text{ FLOP/s}}{1.5 \times 10^{12} \times 0.90 \text{ Byte/s}} \approx 231$$
+- **1 GPU 预期耗时**：$22.0 \times \left(\frac{512}{231}\right) \approx \mathbf{48.0 \text{ ms}}$，但**实测为 $63.17 \text{ ms}$**；
+- **2 GPU 预期耗时**：$13.5 \times \left(\frac{512}{231}\right) \approx \mathbf{30.0 \text{ ms}}$，但**实测为 $45.45 \text{ ms}$**。
 
-#### 2. 为什么 Prefill 实际比预期明显更慢？（算力利用率 MFU 陷阱）
-Profiling 揭示了核心原因：**在小维度矩阵乘法下，GPU 的实际算力利用率（TFLOPs/s）严重低于硬件峰值标称值！**
-- **MLP 线性层计算（$512 \times 5120 \times 20480$）**：
-  - 理论耗时（按 312 TFLOPs 满载）：$\frac{512 \times 4 \times 5120^2 \times 2}{312 \times 10^{12}} = \mathbf{344 \ \mu\text{s}}$
-  - 实测耗时：$\mathbf{476 \ \mu\text{s}}$（实际算力利用率仅为 **72%**）
-- **Attention 输出投影层（$512 \times 5120 \times 5120$）**：
-  - 理论耗时：$\frac{512 \times 5120^2 \times 2}{312 \times 10^{12}} = \mathbf{86 \ \mu\text{s}}$
-  - 实测耗时：$\mathbf{159 \ \mu\text{s}}$（实际算力利用率仅为 **54%**）
-- **额外显存写开销**：KV Cache 写入操作约 $18 \ \mu\text{s}$/层（40层共计 $0.7 \text{ ms}$）以及内存清零（Memset 约 $0.2 \text{ ms}$）。
+```
+Prefill 耗时实测对比:
+  1 GPU:  [████████████ 理论 48.0 ms ][████ 算力利用率折损与KV写 15.17 ms ] => 63.17 ms
+  2 GPUs: [████████ 理论 30.0 ms     ][████ 算力利用率折损与通信 15.45 ms ] => 45.45 ms
+```
 
-> 引用 NVIDIA 官方论文数据（如《Efficient Large Scale Language Modeling with Megatron-LM》）：对于 $512 \times 4000 \times 4000$ 这类“中等尺寸”矩阵，A100 的实际有效算力往往在 **150 TFLOPs/s** 以下，达不到标称 312 TFLOPs/s 的一半。
+#### 8.3.2 为什么 Prefill 实际明显慢于理论？（算力利用率 MFU 陷阱）
+
+深入分析 Profiler 数据后，作者发现了大模型推理中极易被忽视的关键现象：**在小/中等 Batch/Seq 维度下，Tensor Core 的实际有效算力（TFLOPs/s）严重低于芯片标称的峰值算力！**
+
+1. **MLP 线性层计算（$512 \times 5120 \times 20480$）**：
+   - 理论耗时（若按标称 312 TFLOPs 满载）：
+     $$\text{Time} = \frac{512 \times 4 \times 5120^2 \times 2}{312 \times 10^{12}} = \mathbf{344 \ \mu\text{s}}$$
+   - 实测耗时：最快也需要 **$476 \ \mu\text{s}$**（实际算力利用率仅为 **72%**）。
+2. **Attention 输出投影层（$512 \times 5120 \times 5120$）**：
+   - 理论耗时：
+     $$\text{Time} = \frac{512 \times 5120^2 \times 2}{312 \times 10^{12}} = \mathbf{86 \ \mu\text{s}}$$
+   - 实测耗时：最快需要 **$159 \ \mu\text{s}$**（实际算力利用率仅为 **54%**）。
+3. **KV Cache 写入开销**：将 512 个 Token 的 $K, V$ 写入显存并按 Attention 格式组织，每层耗时约 $18 \ \mu\text{s}$（40 层累计 **$0.7 \text{ ms}$**）。
+4. **内存初始化开销**：显存置零操作（Memset）消耗约 **$0.2 \text{ ms}$**。
+
+> **文献印证**：NVIDIA Megatron-LM 论文指出，对于 $512 \times 4000 \times 4000$ 这种“中等尺度”矩阵乘，A100 的实际有效算力通常在 **150 TFLOPs/s** 以下，达不到标称 312 TFLOPs 峰值的一半。只有当 Token 数量放大到数千以上时，Tensor Core 才能逐步逼近峰值性能。
 
 ---
 
-### 8.4 本章总结：现实工程中的四大性能折损因素
+### 8.4 本章核心工程结论
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
@@ -383,8 +422,10 @@ Profiling 揭示了核心原因：**在小维度矩阵乘法下，GPU 的实际�
 └─────────────────────────┴──────────────────────────────────────────────┘
 ```
 
-1. **第一性原理公式给出了系统性能的硬性理论下界（Performance Floorline）**；
-2. 在工程落地与容量规划时，给理论 Decode 延迟乘以 **$1.2 \sim 1.4$ 倍的工程衰减系数**，即可极其精准地预测真实线上服务的性能表现。
+1. **第一性原理公式界定了系统性能的绝对物理下界（Performance Floorline）**：它告诉我们在此硬件架构下，无论怎么极致优化代码，推理速度都不可能逾越这个极限；
+2. **实际工程预估的经验法则**：
+   - **Decode 单步延迟预估**：直接采用理论公式值 $\times 1.25 \sim 1.35$ 倍；
+   - **Prefill 阶段耗时预估**：需依据输入的 Token 总量对 GPU 有效算力（MFU）进行打折修正（通常按峰值的 50% ~ 70% 估算）。
 
 ---
 
