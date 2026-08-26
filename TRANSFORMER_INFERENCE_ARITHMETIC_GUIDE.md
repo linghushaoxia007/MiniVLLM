@@ -16,6 +16,7 @@
 8. [第七部分：Intermediate Memory Costs（中间激活与访存瓶颈）](#7-intermediate-memory-costs)
 9. [第八部分：Comparing Against Real Benchmarks（实测对比与损耗归因）](#8-comparing-against-real-benchmarks)
 10. [文末思考题（Exercises）精解](#9-exercises-精解)
+11. [附录：用 vLLM Bench 在 Ubuntu 上复现第八部分（Llama-2-13B）](#10-附录用-vllm-bench-复现第八部分)
 
 ---
 
@@ -427,6 +428,8 @@ Prefill 耗时实测对比:
    - **Decode 单步延迟预估**：直接采用理论公式值 $\times 1.25 \sim 1.35$ 倍；
    - **Prefill 阶段耗时预估**：需依据输入的 Token 总量对 GPU 有效算力（MFU）进行打折修正（通常按峰值的 50% ~ 70% 估算）。
 
+完整的云上复现步骤（Llama-2-13B + `vllm bench`）见下文附录，以及独立执行计划 [`LLAMA2_13B_VLLM_BENCH_PLAN.md`](./LLAMA2_13B_VLLM_BENCH_PLAN.md)。
+
 ---
 
 ## 9. Exercises 精解
@@ -449,3 +452,26 @@ Prefill 阶段一次性处理大量 Token（$L \gg 208$），计算强度极高�
 - **劣势**：
   1. 张量并行度增加导致 All-Reduce 通信次数与拓扑开销增加；
   2. 每张卡分配到的 $d_\text{model} / N$ 变小，可能低于算力通信比临界点，导致通信无法被隐藏。
+
+---
+
+## 10. 附录：用 vLLM Bench 复现第八部分
+
+在 Ubuntu 云服务器上用 **Llama-2-13B** + **`vllm bench latency`** 对照原文 8.2/8.3。完整命令、排错与结果表见 [`LLAMA2_13B_VLLM_BENCH_PLAN.md`](./LLAMA2_13B_VLLM_BENCH_PLAN.md)。
+
+**最小对照集**（Context=512, Batch=1, 生成 10 tokens）：
+
+```bash
+# 单卡端到端（对齐原文 283.60 ms）
+vllm bench latency --model meta-llama/Llama-2-13b-hf \
+  --tensor-parallel-size 1 --input-len 512 --output-len 10 --batch-size 1 \
+  --num-iters-warmup 5 --num-iters 20 --dtype bfloat16
+
+# 单卡 Prefill 近似（对齐 context time 63.17 ms）
+vllm bench latency --model meta-llama/Llama-2-13b-hf \
+  --tensor-parallel-size 1 --input-len 512 --output-len 1 --batch-size 1 \
+  --num-iters-warmup 5 --num-iters 20 --dtype bfloat16
+```
+
+Decode 单步：$(T_{512\to10} - T_{512\to1}) / 9$。  
+不要追求与 2022 FasterTransformer 毫秒数完全相等；验证的是 **Memory-bound Decode ≈ 读一遍权重 / 带宽**，以及 Prefill 因 MFU 不足而更慢。
